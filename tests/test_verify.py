@@ -8,6 +8,7 @@ import uuid
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from aap_verify.core.anchor_local import create_local_proof
 from aap_verify.core.hashing import (
@@ -49,7 +50,12 @@ def _build_events(session_id: str, values: list[str], algorithm: str) -> list[di
     return events
 
 
-def _write_bundle(path: Path, algorithm: str = "sha384", tamper: str | None = None) -> None:
+def _write_bundle(
+    path: Path,
+    algorithm: str = "sha384",
+    tamper: str | None = None,
+    profile: dict[str, Any] | None = None,
+) -> None:
     os.environ["AAP_ALLOW_INSECURE_LOCAL"] = "1"
 
     digest_len = get_digest_hex_length(algorithm)
@@ -104,6 +110,25 @@ def _write_bundle(path: Path, algorithm: str = "sha384", tamper: str | None = No
         f"anchors/anchor_{anchor_id}.json": anchor_bytes,
         proof_path: proof_bytes,
     }
+    profiles = []
+    if profile:
+        profile_name = profile["name"]
+        profile_path = profile.get("path", f"profiles/{profile_name}/decision.json")
+        profile_content = profile.get("content") or {
+            "profile": profile_name,
+            "version": profile.get("version", "1.0"),
+            "decision_id": "demo-decision",
+        }
+        profile_bytes = json.dumps(profile_content, indent=2, sort_keys=True).encode("utf-8")
+        file_contents[profile_path] = profile_bytes
+        profiles.append(
+            {
+                "name": profile_name,
+                "version": profile.get("version", "1.0"),
+                "path_prefix": profile.get("path_prefix", f"profiles/{profile_name}/"),
+                "required_files": profile.get("required_files", [profile_path]),
+            }
+        )
     file_hashes = {
         name: f"{algorithm}:{hash_hex(data, algorithm)}" for name, data in file_contents.items()
     }
@@ -150,7 +175,7 @@ def _write_bundle(path: Path, algorithm: str = "sha384", tamper: str | None = No
             "timestamp_protocol": f"RFC 3161 | local-hmac-{algorithm}",
         },
         "timestamp_evidence": [timestamp_entry],
-        "profiles": [],
+        "profiles": profiles,
         "file_hashes": file_hashes,
     }
 
@@ -159,6 +184,8 @@ def _write_bundle(path: Path, algorithm: str = "sha384", tamper: str | None = No
         manifest["integrity"]["chain_genesis"] = "0" * wrong_len
     elif tamper == "evidence_scope_sessions_mismatch":
         manifest["evidence_scope"]["sessions"] = ["unknown-session"]
+    elif tamper == "profile_required_file_missing" and profiles:
+        profiles[0]["required_files"] = ["profiles/governed_action/missing.json"]
 
     manifest_bytes = json.dumps(manifest, indent=2, sort_keys=True).encode("utf-8")
 
@@ -197,6 +224,50 @@ class TestVerify(unittest.TestCase):
                 result["checks"]["timestamp_evidence"]["error_code"],
                 "TIMESTAMP_EVIDENCE_PROOF_HASH_MISMATCH",
             )
+
+    def test_governed_action_profile_bundle_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "governed_action_profile.aap"
+            _write_bundle(
+                bundle,
+                algorithm="sha384",
+                profile={
+                    "name": "governed_action",
+                    "version": "1.0",
+                    "path": "profiles/governed_action/decision.json",
+                    "content": {
+                        "profile": "governed_action",
+                        "version": "1.0",
+                        "decision_id": "act-123",
+                        "final_verdict": "approval_required",
+                    },
+                },
+            )
+            result = verify_package(bundle)
+            self.assertEqual(result["verification"], "PASS", result)
+            self.assertEqual(result["checks"]["profiles"]["status"], "PASS")
+
+    def test_governed_action_profile_missing_required_file_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp) / "governed_action_profile_missing.aap"
+            _write_bundle(
+                bundle,
+                algorithm="sha384",
+                tamper="profile_required_file_missing",
+                profile={
+                    "name": "governed_action",
+                    "version": "1.0",
+                    "path": "profiles/governed_action/decision.json",
+                    "content": {
+                        "profile": "governed_action",
+                        "version": "1.0",
+                        "decision_id": "act-123",
+                    },
+                },
+            )
+            result = verify_package(bundle)
+            self.assertEqual(result["verification"], "FAIL")
+            self.assertEqual(result["checks"]["profiles"]["status"], "FAIL")
 
     def test_digest_algorithm_mismatch_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

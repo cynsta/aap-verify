@@ -78,6 +78,7 @@ The verifier currently checks:
 - `evidence_scope` consistency against discovered sessions/batches/anchors.
 - `timestamp_evidence` consistency with anchors and file hashes.
 - Optional profile-required files.
+- Profile-driven governed action bundles that declare required profile files.
 
 ## Trust Model and Limits
 
